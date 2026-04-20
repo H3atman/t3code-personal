@@ -53,7 +53,7 @@ function providerStatusMessage(provider: ServerProvider): string {
   return provider.usage.message ?? "";
 }
 
-function usageBarClass(state: ProviderUsageState, window: ServerProviderUsageWindow): string {
+function usageBarColor(state: ProviderUsageState, window: ServerProviderUsageWindow): string {
   if (state === "syncing") {
     return "bg-sky-500";
   }
@@ -74,6 +74,48 @@ function usageBarWidth(state: ProviderUsageState, percentUsed: number | null): n
     return 35;
   }
   return 0;
+}
+
+interface UsageWindowRowProps {
+  readonly window: ServerProviderUsageWindow;
+  readonly state: ProviderUsageState;
+  /** When true the row uses slightly more subdued label styling (secondary window). */
+  readonly secondary?: boolean;
+}
+
+function UsageWindowRow({ window, state, secondary = false }: UsageWindowRowProps) {
+  const resetLabel = formatProviderUsageResetAt(window.resetsAt);
+
+  return (
+    <div
+      className="space-y-0.5"
+      data-provider-usage-window={window.id}
+    >
+      <div className="flex items-baseline justify-between gap-2">
+        <div
+          className={`font-medium ${secondary ? "text-foreground/70 text-[11px]" : "text-foreground/90 text-[11.5px]"}`}
+        >
+          {window.label}
+          {resetLabel ? (
+            <span className="ml-1.5 font-normal text-muted-foreground/70 text-[10px]">
+              resets in {resetLabel}
+            </span>
+          ) : null}
+        </div>
+        <div
+          className={`shrink-0 tabular-nums text-muted-foreground ${secondary ? "text-[10.5px]" : "text-[11px]"}`}
+        >
+          {formatProviderUsagePercent(window.percentUsed)}
+        </div>
+      </div>
+      <div className={`overflow-hidden rounded-full bg-muted ${secondary ? "h-[3px]" : "h-1"}`}>
+        <div
+          className={`h-full rounded-full transition-[width] duration-200 ${usageBarColor(state, window)}`}
+          style={{ width: `${usageBarWidth(state, window.percentUsed)}%` }}
+        />
+      </div>
+    </div>
+  );
 }
 
 export function SidebarProviderUsageCard() {
@@ -125,7 +167,7 @@ export function SidebarProviderUsageCard() {
         </button>
       </div>
 
-      <div className="space-y-2.5">
+      <div className="space-y-3">
         {knownProviders.map((provider) => {
           const orderedWindows = orderProviderUsageWindows(provider.usage?.windows ?? []);
           const planLabel = shortProviderPlanLabel(provider.auth.label);
@@ -134,67 +176,41 @@ export function SidebarProviderUsageCard() {
             !provider.usage ||
             provider.usage.windows.length === 0 ||
             provider.usage.state !== "available";
+          const state = provider.usage?.state ?? "unavailable";
 
           return (
             <div
               key={provider.provider}
-              className="space-y-1.5"
               data-provider-usage-provider={provider.provider}
             >
-              <div className="flex items-center justify-between gap-2">
+              {/* Provider header */}
+              <div className="mb-1.5 flex items-center justify-between gap-2">
                 <div className="font-medium text-foreground">
                   {providerDisplayLabel(provider.provider)}
                 </div>
                 {planLabel ? (
-                  <div className="rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                  <div className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
                     {planLabel}
                   </div>
                 ) : null}
               </div>
 
+              {/* Fallback message */}
               {showFallbackMessage && statusMessage ? (
                 <div className="text-[11px] leading-4 text-muted-foreground">{statusMessage}</div>
               ) : null}
 
+              {/* Stacked usage windows — 5h on top, 7d below */}
               {orderedWindows.length > 0 ? (
                 <div className="space-y-1.5">
-                  {orderedWindows.map((window) => {
-                    const resetLabel = formatProviderUsageResetAt(window.resetsAt);
-                    const state = provider.usage?.state ?? "unavailable";
-
-                    return (
-                      <div
-                        key={window.id}
-                        className="space-y-1"
-                        data-provider-usage-window={window.id}
-                      >
-                        <div className="flex items-baseline justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="font-medium text-foreground/90">{window.label}</div>
-                            {resetLabel ? (
-                              <div className="text-[11px] text-muted-foreground">
-                                Resets in {resetLabel}
-                              </div>
-                            ) : null}
-                          </div>
-                          <div className="shrink-0 tabular-nums text-muted-foreground">
-                            {formatProviderUsagePercent(window.percentUsed)}
-                          </div>
-                        </div>
-                        <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-                          <div
-                            className={`h-full rounded-full transition-[width] duration-200 ${usageBarClass(
-                              state,
-                              window,
-                            )}`}
-                            style={{
-                              width: `${usageBarWidth(state, window.percentUsed)}%`,
-                            }}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {orderedWindows.map((window, index) => (
+                    <UsageWindowRow
+                      key={window.id}
+                      window={window}
+                      state={state}
+                      secondary={index > 0}
+                    />
+                  ))}
                 </div>
               ) : null}
             </div>
