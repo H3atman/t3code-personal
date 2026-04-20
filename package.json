@@ -85,6 +85,10 @@
     ]
   },
   "trustedDependencies": [
+    "electron",
     "node-pty"
-  ]
+  ],
+  "dependencies": {
+    "@t3tools/monorepo": "."
+  }
 }
