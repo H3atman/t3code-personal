@@ -47,6 +47,7 @@ import {
   Cause,
   DateTime,
   Deferred,
+  Duration,
   Effect,
   Exit,
   FileSystem,
@@ -178,6 +179,18 @@ export interface ClaudeAdapterLiveOptions {
   }) => ClaudeQueryRuntime;
   readonly nativeEventLogPath?: string;
   readonly nativeEventLogger?: EventNdjsonLogger;
+  /**
+   * If provided, the adapter starts a scoped fiber that periodically fetches
+   * Claude account usage from this effect and emits
+   * `account.rate-limits.updated` events. The effect should return the raw
+   * OAuth usage snapshot (or undefined to skip this tick). Errors are logged
+   * and retried on the next interval.
+   */
+  readonly usageFetcher?: Effect.Effect<unknown | undefined, unknown>;
+  /** Polling interval for `usageFetcher`. Defaults to 5 minutes. */
+  readonly usagePollInterval?: Duration.Input;
+  /** Backoff applied after a `usageFetcher` failure. Defaults to 1 minute. */
+  readonly usagePollErrorBackoff?: Duration.Input;
 }
 
 function isUuid(value: string): boolean {
@@ -987,6 +1000,56 @@ const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
   const offerRuntimeEvent = (event: ProviderRuntimeEvent): Effect.Effect<void> =>
     Queue.offer(runtimeEventQueue, event).pipe(Effect.asVoid);
+
+  if (options?.usageFetcher) {
+    const usageFetcher = options.usageFetcher;
+    const pollInterval = options.usagePollInterval ?? Duration.minutes(5);
+    const errorBackoff = options.usagePollErrorBackoff ?? Duration.minutes(1);
+    const usagePollerThreadId = ThreadId.make("system.claude-usage-poller");
+
+    const emitUsageSnapshot = (snapshot: unknown) =>
+      Effect.gen(function* () {
+        const stamp = yield* makeEventStamp();
+        yield* offerRuntimeEvent({
+          eventId: stamp.eventId,
+          provider: PROVIDER,
+          threadId: usagePollerThreadId,
+          createdAt: stamp.createdAt,
+          type: "account.rate-limits.updated",
+          payload: { rateLimits: snapshot },
+        });
+      });
+
+    const pollOnce = Effect.gen(function* () {
+      const outcome = yield* usageFetcher.pipe(
+        Effect.map((snapshot) => ({ ok: true as const, snapshot })),
+        Effect.catchCause((cause) =>
+          Effect.logDebug("claude.adapter.usage-poll-failed", {
+            cause,
+          }).pipe(Effect.as({ ok: false as const })),
+        ),
+      );
+      if (!outcome.ok) {
+        return errorBackoff;
+      }
+      if (outcome.snapshot !== undefined) {
+        yield* emitUsageSnapshot(outcome.snapshot);
+      }
+      return pollInterval;
+    });
+
+    yield* Effect.forever(
+      pollOnce.pipe(
+        Effect.flatMap((delay) => Effect.sleep(delay)),
+        Effect.catchDefect((defect: unknown) =>
+          Effect.gen(function* () {
+            yield* Effect.logWarning("claude.adapter.usage-poll-defect", { defect });
+            yield* Effect.sleep(errorBackoff);
+          }),
+        ),
+      ),
+    ).pipe(Effect.forkScoped);
+  }
 
   const logNativeSdkMessage = Effect.fn("logNativeSdkMessage")(function* (
     context: ClaudeSessionContext,

@@ -18,7 +18,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
-import { Effect, Fiber, Layer, Random, Stream } from "effect";
+import { Duration, Effect, Fiber, Layer, Random, Stream } from "effect";
 
 import { attachmentRelativePath } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
@@ -3421,4 +3421,53 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+
+  it.effect("emits account.rate-limits.updated when the usage poller ticks", () => {
+    const usageSnapshot = {
+      five_hour: {
+        utilization: 42,
+        resets_at: "2026-04-20T23:00:00Z",
+      },
+      seven_day: {
+        utilization: 87,
+        resets_at: "2026-04-27T00:00:00Z",
+      },
+    };
+    const fetchCalls: Array<void> = [];
+    const usageFetcher = Effect.sync(() => {
+      fetchCalls.push(undefined);
+      return usageSnapshot;
+    });
+
+    const layer = makeClaudeAdapterLive({
+      createQuery: () => new FakeClaudeQuery(),
+      usageFetcher,
+      usagePollInterval: Duration.seconds(30),
+      usagePollErrorBackoff: Duration.seconds(30),
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(ServerSettingsService.layerTest()),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const firstEvent = yield* Stream.runHead(adapter.streamEvents);
+      assert.equal(firstEvent._tag, "Some");
+      if (firstEvent._tag !== "Some") {
+        return;
+      }
+      assert.equal(firstEvent.value.type, "account.rate-limits.updated");
+      if (firstEvent.value.type !== "account.rate-limits.updated") {
+        return;
+      }
+      assert.equal(firstEvent.value.provider, "claudeAgent");
+      assert.deepEqual(firstEvent.value.payload.rateLimits, usageSnapshot);
+      assert.isAtLeast(fetchCalls.length, 1);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
 });
