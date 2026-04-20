@@ -17,7 +17,7 @@ import {
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, vi } from "@effect/vitest";
 
-import { Effect, Exit, Fiber, Layer, Option, Queue, Scope, Stream } from "effect";
+import { Duration, Effect, Exit, Fiber, Layer, Option, Queue, Scope, Stream } from "effect";
 import * as CodexErrors from "effect-codex-app-server/errors";
 
 import { ServerConfig } from "../../config.ts";
@@ -31,7 +31,7 @@ import {
   type CodexSessionRuntimeShape,
   type CodexThreadSnapshot,
 } from "./CodexSessionRuntime.ts";
-import { makeCodexAdapterLive } from "./CodexAdapter.ts";
+import { makeCodexAdapterLive, type CodexAdapterLiveOptions } from "./CodexAdapter.ts";
 
 const asThreadId = (value: string): ThreadId => ThreadId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
@@ -1029,3 +1029,60 @@ it.effect("flushes managed native logs when the adapter layer shuts down", () =>
     }
   }),
 );
+
+// ─── Usage Poller ────────────────────────────────────────────────────────────
+
+const makeUsagePollerLayer = (options: CodexAdapterLiveOptions) =>
+  makeCodexAdapterLive(options).pipe(
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+    Layer.provideMerge(ServerSettingsService.layerTest()),
+    Layer.provideMerge(providerSessionDirectoryTestLayer),
+    Layer.provideMerge(NodeServices.layer),
+  );
+
+it.effect("emits account.rate-limits.updated when the Codex usage poller ticks", () => {
+  const usageSnapshot = {
+    five_hour: {
+      rateLimitType: "five_hour",
+      windowDurationMins: 300,
+      totalTokens: 12_345,
+      inputTokens: 8_000,
+      outputTokens: 4_345,
+    },
+    seven_day: {
+      rateLimitType: "seven_day",
+      windowDurationMins: 10_080,
+      totalTokens: 87_654,
+      inputTokens: 60_000,
+      outputTokens: 27_654,
+    },
+    sessionPath: "/home/user/.codex/sessions/2026/04/20/rollout-abc.jsonl",
+  };
+  const fetchCalls: Array<void> = [];
+  const usageFetcher = Effect.sync(() => {
+    fetchCalls.push(undefined);
+    return usageSnapshot as unknown;
+  });
+
+  const layer = makeUsagePollerLayer({
+    usageFetcher,
+    usagePollInterval: Duration.seconds(30),
+    usagePollErrorBackoff: Duration.seconds(30),
+  });
+
+  return Effect.gen(function* () {
+    const adapter = yield* CodexAdapter;
+    const firstEvent = yield* Stream.runHead(adapter.streamEvents);
+    assert.equal(firstEvent._tag, "Some");
+    if (firstEvent._tag !== "Some") {
+      return;
+    }
+    assert.equal(firstEvent.value.type, "account.rate-limits.updated");
+    if (firstEvent.value.type !== "account.rate-limits.updated") {
+      return;
+    }
+    assert.equal(firstEvent.value.provider, "codex");
+    assert.deepStrictEqual(firstEvent.value.payload.rateLimits, usageSnapshot);
+    assert.ok(fetchCalls.length >= 1, "usageFetcher should have been called at least once");
+  }).pipe(Effect.provide(layer));
+});

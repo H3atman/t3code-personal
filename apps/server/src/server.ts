@@ -20,6 +20,7 @@ import { makeEventNdjsonLogger } from "./provider/Layers/EventNdjsonLogger.ts";
 import { ProviderSessionDirectoryLive } from "./provider/Layers/ProviderSessionDirectory.ts";
 import { ProviderSessionRuntimeRepositoryLive } from "./persistence/Layers/ProviderSessionRuntime.ts";
 import { makeCodexAdapterLive } from "./provider/Layers/CodexAdapter.ts";
+import { defaultCodexRolloutUsageFetcher } from "./provider/codexRolloutUsage.ts";
 import { makeClaudeAdapterLive } from "./provider/Layers/ClaudeAdapter.ts";
 import { defaultClaudeOauthUsageFetcher } from "./provider/claudeOauthUsage.ts";
 import { makeCursorAdapterLive } from "./provider/Layers/CursorAdapter.ts";
@@ -154,9 +155,10 @@ const ProviderLayerLive = Layer.unwrap(
     const canonicalEventLogger = yield* makeEventNdjsonLogger(providerEventLogPath, {
       stream: "canonical",
     });
-    const codexAdapterLayer = makeCodexAdapterLive(
-      nativeEventLogger ? { nativeEventLogger } : undefined,
-    );
+    const codexAdapterLayer = makeCodexAdapterLive({
+      ...(nativeEventLogger ? { nativeEventLogger } : {}),
+      usageFetcher: defaultCodexRolloutUsageFetcher(),
+    });
     const claudeAdapterLayer = makeClaudeAdapterLive({
       ...(nativeEventLogger ? { nativeEventLogger } : {}),
       usageFetcher: defaultClaudeOauthUsageFetcher(),

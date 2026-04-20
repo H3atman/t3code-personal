@@ -15,13 +15,26 @@ import {
   type ProviderRequestKind,
   type ThreadTokenUsageSnapshot,
   type ProviderUserInputAnswers,
+  EventId,
   RuntimeItemId,
   RuntimeRequestId,
   ProviderApprovalDecision,
   ThreadId,
   ProviderSendTurnInput,
 } from "@t3tools/contracts";
-import { Effect, Exit, Fiber, FileSystem, Layer, Queue, Schema, Scope, Stream } from "effect";
+import {
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  FileSystem,
+  Layer,
+  Queue,
+  Random,
+  Schema,
+  Scope,
+  Stream,
+} from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as EffectCodexSchema from "effect-codex-app-server/schema";
@@ -60,6 +73,12 @@ export interface CodexAdapterLiveOptions {
   >;
   readonly nativeEventLogPath?: string;
   readonly nativeEventLogger?: EventNdjsonLogger;
+  /** Optional effect that fetches a raw usage snapshot (e.g. from JSONL files). */
+  readonly usageFetcher?: Effect.Effect<unknown | undefined, unknown>;
+  /** How often to poll `usageFetcher`. Defaults to 5 minutes. */
+  readonly usagePollInterval?: Duration.Input;
+  /** Backoff after a `usageFetcher` failure. Defaults to 1 minute. */
+  readonly usagePollErrorBackoff?: Duration.Input;
 }
 
 interface CodexAdapterSessionContext {
@@ -1640,6 +1659,59 @@ const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       Effect.ignore,
     ),
   );
+
+  // Usage poller — emits account.rate-limits.updated on a background fiber.
+  if (options?.usageFetcher) {
+    const usageFetcher = options.usageFetcher;
+    const pollInterval = options.usagePollInterval ?? Duration.minutes(5);
+    const errorBackoff = options.usagePollErrorBackoff ?? Duration.minutes(1);
+    const usagePollerThreadId = ThreadId.make("system.codex-usage-poller");
+    const nowIso = Effect.sync(() => new Date().toISOString());
+    const nextEventId = Effect.map(Random.nextUUIDv4, (id) => EventId.make(id));
+
+    const emitUsageSnapshot = (snapshot: unknown) =>
+      Effect.gen(function* () {
+        const [eventId, createdAt] = yield* Effect.all([nextEventId, nowIso]);
+        yield* Queue.offer(runtimeEventQueue, {
+          eventId,
+          provider: PROVIDER,
+          threadId: usagePollerThreadId,
+          createdAt,
+          type: "account.rate-limits.updated",
+          payload: { rateLimits: snapshot },
+        }).pipe(Effect.asVoid);
+      });
+
+    const pollOnce = Effect.gen(function* () {
+      const outcome = yield* usageFetcher.pipe(
+        Effect.map((snapshot) => ({ ok: true as const, snapshot })),
+        Effect.catchCause((cause) =>
+          Effect.logDebug("codex.adapter.usage-poll-failed", { cause }).pipe(
+            Effect.as({ ok: false as const }),
+          ),
+        ),
+      );
+      if (!outcome.ok) {
+        return errorBackoff;
+      }
+      if (outcome.snapshot !== undefined) {
+        yield* emitUsageSnapshot(outcome.snapshot);
+      }
+      return pollInterval;
+    });
+
+    yield* Effect.forever(
+      pollOnce.pipe(
+        Effect.flatMap((delay) => Effect.sleep(delay)),
+        Effect.catchDefect((defect: unknown) =>
+          Effect.gen(function* () {
+            yield* Effect.logWarning("codex.adapter.usage-poll-defect", { defect });
+            yield* Effect.sleep(errorBackoff);
+          }),
+        ),
+      ),
+    ).pipe(Effect.forkScoped);
+  }
 
   return {
     provider: PROVIDER,
